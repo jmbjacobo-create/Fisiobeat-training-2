@@ -1,4 +1,5 @@
-create extension if not exists pgcrypto;
+create schema if not exists extensions;
+create extension if not exists pgcrypto with schema extensions;
 
 create table if not exists public.fisiobeat_settings (
   id boolean primary key default true check (id),
@@ -54,7 +55,7 @@ as $$
     select 1
     from public.fisiobeat_settings
     where id = true
-      and admin_password_hash = crypt(admin_password, admin_password_hash)
+      and admin_password_hash = extensions.crypt(admin_password, admin_password_hash)
   );
 $$;
 
@@ -85,7 +86,7 @@ begin
   }'::jsonb);
 
   insert into public.fisiobeat_settings (id, admin_password_hash)
-  values (true, crypt(admin_password, gen_salt('bf')));
+  values (true, extensions.crypt(admin_password, extensions.gen_salt('bf')));
 
   insert into public.fisiobeat_state (id, data)
   values (true, next_state)
