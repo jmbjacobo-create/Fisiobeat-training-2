@@ -1,7 +1,10 @@
-const APP_VERSION = '2026.06.23.1';
+const APP_VERSION = '2026.06.26.1';
 const DB_KEY = 'fisiobeat_training_admin_v1';
-const CLIENT_CACHE_KEY = 'fisiobeat_training_client_cache_v1';
+const ADMIN_SESSION_KEY = 'fisiobeat_training_admin_password_v1';
+const CLIENT_CACHE_KEY = 'fisiobeat_training_client_code_v2';
 const CLIENT_LANG_KEY = 'fisiobeat_training_client_lang_v1';
+const SUPABASE_URL = 'https://heiwmcznrcjbigbhffez.supabase.co';
+const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_-cshZKU1ZzwVSk_MBKT1IQ_9UN2db59';
 const BLOCKS = [
   { key: 'warmup', label: 'Calentamiento' },
   { key: 'strength', label: 'Fuerza' },
@@ -39,8 +42,8 @@ const I18N = {
     enterPin: 'Introduce el PIN',
     completedToast: 'Entrenamiento marcado como completado',
     missingPlanTitle: 'FisioBeat',
-    missingPlanText: 'No hay una planificación cargada en este enlace.',
-    missingPlanHelp: 'Abre el enlace privado que te ha enviado Jacobo. Si acabas de actualizar la app, vuelve a abrir el enlace del cliente y añade de nuevo a pantalla de inicio.',
+    missingPlanText: 'No hay un cliente asociado a este enlace.',
+    missingPlanHelp: 'Abre el enlace privado que te ha enviado Jacobo. Debe tener el formato client.html?client=...',
     trainerAccess: 'Acceso entrenador',
     openYoutube: 'Abrir vídeo en YouTube',
     watchVideo: 'Ver vídeo',
@@ -90,8 +93,8 @@ const I18N = {
     enterPin: 'Enter your PIN',
     completedToast: 'Training marked as completed',
     missingPlanTitle: 'FisioBeat',
-    missingPlanText: 'There is no training plan loaded in this link.',
-    missingPlanHelp: 'Open the private link sent by Jacobo. If the app was just updated, reopen the client link and add it to the home screen again.',
+    missingPlanText: 'There is no client associated with this link.',
+    missingPlanHelp: 'Open the private link sent by Jacobo. It must use the format client.html?client=...',
     trainerAccess: 'Trainer access',
     openYoutube: 'Open video on YouTube',
     watchVideo: 'Watch video',
@@ -189,9 +192,44 @@ let toastTimer = null;
 let clientPayload = null;
 let clientFeedback = {};
 let clientLang = getInitialClientLang();
+let adminPassword = sessionStorage.getItem(ADMIN_SESSION_KEY) || '';
+let adminUnlocked = false;
+let adminLoading = false;
+let cloudSaveTimer = null;
+let clientAccess = { code: '', pin: '' };
+let selectedClientDay = 'today';
+let clientFeedbackSaveTimers = {};
 
 function id(prefix = 'id') {
   return `${prefix}_${Math.random().toString(36).slice(2, 10)}_${Date.now().toString(36)}`;
+}
+
+function publicCode(prefix = 'fb') {
+  return `${prefix}_${Math.random().toString(36).slice(2, 8)}${Date.now().toString(36).slice(-4)}`;
+}
+
+function cloudEnabled() {
+  return SUPABASE_URL.startsWith('https://') && SUPABASE_PUBLISHABLE_KEY.startsWith('sb_');
+}
+
+async function supabaseRpc(functionName, body = {}) {
+  if (!cloudEnabled()) throw new Error('Supabase no está configurado');
+  const response = await fetch(`${SUPABASE_URL}/rest/v1/rpc/${functionName}`, {
+    method: 'POST',
+    headers: {
+      apikey: SUPABASE_PUBLISHABLE_KEY,
+      Authorization: `Bearer ${SUPABASE_PUBLISHABLE_KEY}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify(body)
+  });
+  const text = await response.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!response.ok) {
+    const message = data?.message || data?.hint || text || 'Error de Supabase';
+    throw new Error(message);
+  }
+  return data;
 }
 
 function todayKey(offsetDays = 0) {
@@ -243,6 +281,7 @@ function seedState() {
     ],
     workouts: [],
     templates: [],
+    feedbacks: [],
     settings: {}
   };
 }
@@ -255,6 +294,7 @@ function normalizeState(input = {}) {
     exercises: Array.isArray(safe.exercises) ? safe.exercises.map(normalizeExercise) : [],
     workouts: Array.isArray(safe.workouts) ? safe.workouts.map(normalizeWorkout) : [],
     templates: Array.isArray(safe.templates) ? safe.templates.map(normalizeTemplate) : [],
+    feedbacks: Array.isArray(safe.feedbacks) ? safe.feedbacks.map(normalizeFeedback) : [],
     settings: safe.settings && typeof safe.settings === 'object' ? safe.settings : {}
   };
 }
@@ -266,6 +306,7 @@ function normalizeClient(client = {}) {
     email: String(client.email || ''),
     phone: String(client.phone || ''),
     pin: String(client.pin || ''),
+    publicCode: String(client.publicCode || client.code || publicCode('client')),
     active: client.active !== false,
     createdAt: client.createdAt || new Date().toISOString()
   };
@@ -334,9 +375,81 @@ function normalizeTemplate(template = {}) {
   };
 }
 
+function normalizeFeedback(feedback = {}) {
+  return {
+    id: String(feedback.id || id('fb')),
+    client_public_code: String(feedback.client_public_code || feedback.clientCode || ''),
+    workout_id: String(feedback.workout_id || feedback.workoutId || ''),
+    workout_date: String(feedback.workout_date || feedback.workoutDate || ''),
+    client_name: String(feedback.client_name || feedback.clientName || ''),
+    completed: feedback.completed === true,
+    effort: String(feedback.effort || feedback.rpe || ''),
+    pain: String(feedback.pain || ''),
+    note: String(feedback.note || ''),
+    created_at: feedback.created_at || feedback.createdAt || '',
+    updated_at: feedback.updated_at || feedback.updatedAt || ''
+  };
+}
+
 function saveState() {
   state.version = APP_VERSION;
   localStorage.setItem(DB_KEY, JSON.stringify(state));
+  queueCloudSave();
+}
+
+function stateForCloud() {
+  const clean = JSON.parse(JSON.stringify(state));
+  delete clean.feedbacks;
+  return normalizeState(clean);
+}
+
+function queueCloudSave() {
+  if (!cloudEnabled() || !adminUnlocked || !adminPassword) return;
+  clearTimeout(cloudSaveTimer);
+  cloudSaveTimer = setTimeout(() => {
+    saveCloudState().catch(error => {
+      console.error(error);
+      toast('No se pudo guardar en Supabase');
+    });
+  }, 450);
+}
+
+async function saveCloudState() {
+  await supabaseRpc('admin_save_state', {
+    admin_password: adminPassword,
+    state_data: stateForCloud()
+  });
+}
+
+async function loadCloudState(password) {
+  const remoteState = await supabaseRpc('admin_get_state', { admin_password: password });
+  state = normalizeState(remoteState);
+  selectedClientId = state.clients[0]?.id || '';
+  if (!state.clients.some(client => client.id === selectedClientId)) selectedClientId = state.clients[0]?.id || '';
+  saveState();
+  return state;
+}
+
+async function setupCloudAdmin(password) {
+  const initialState = stateForCloud();
+  const remoteState = await supabaseRpc('setup_admin', {
+    admin_password: password,
+    initial_state: initialState
+  });
+  state = normalizeState(remoteState);
+  saveState();
+}
+
+function setAdminSession(password) {
+  adminPassword = password;
+  adminUnlocked = true;
+  sessionStorage.setItem(ADMIN_SESSION_KEY, password);
+}
+
+function clearAdminSession() {
+  adminPassword = '';
+  adminUnlocked = false;
+  sessionStorage.removeItem(ADMIN_SESSION_KEY);
 }
 
 function toast(message) {
@@ -434,10 +547,10 @@ function isClientPage() {
   return location.pathname.toLowerCase().endsWith('/client.html') || location.pathname.toLowerCase().endsWith('client.html');
 }
 
-function getPlanTokenFromLocation() {
+function getClientCodeFromLocation() {
   const params = new URLSearchParams(location.search || '');
-  const queryToken = params.get('plan');
-  if (queryToken) return decodeURIComponent(queryToken);
+  const queryCode = params.get('client');
+  if (queryCode) return decodeURIComponent(queryCode);
   return '';
 }
 
@@ -446,41 +559,42 @@ function getClientCache() {
     const raw = localStorage.getItem(CLIENT_CACHE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw);
-    if (parsed && parsed.token) return parsed;
+    if (parsed && parsed.code) return parsed;
   } catch (error) {
     console.warn('Could not load client cache', error);
   }
   return null;
 }
 
-function saveClientToken(token) {
-  if (!token) return;
+function saveClientCode(code) {
+  if (!code) return;
   try {
-    localStorage.setItem(CLIENT_CACHE_KEY, JSON.stringify({ token, at: Date.now() }));
+    localStorage.setItem(CLIENT_CACHE_KEY, JSON.stringify({ code, at: Date.now() }));
   } catch (error) {
-    console.warn('Could not save client token', error);
+    console.warn('Could not save client code', error);
   }
 }
 
-function clearClientToken() {
+function clearClientCode() {
   localStorage.removeItem(CLIENT_CACHE_KEY);
 }
 
 function render() {
-  const token = getPlanTokenFromLocation();
-  if (token) return renderClientGate(token);
   if (isClientPage()) {
+    const code = getClientCodeFromLocation();
+    if (code) return renderClientGate(code);
     const cached = getClientCache();
-    if (cached?.token) return renderClientGate(cached.token, true);
+    if (cached?.code) return renderClientGate(cached.code, true);
     return renderMissingClientPlan();
   }
+  if (cloudEnabled() && !adminUnlocked) return renderAdminLogin();
   renderAdmin();
 }
 
 window.addEventListener('hashchange', render);
 if ('caches' in window) {
   caches.keys().then(keys => Promise.all(
-    keys.filter(k => k.startsWith('fisiobeat-training-') && k !== 'fisiobeat-training-v202606231')
+    keys.filter(k => k.startsWith('fisiobeat-training-') && k !== 'fisiobeat-training-v202606261')
       .map(k => caches.delete(k))
   )).catch(() => {});
 }
@@ -488,6 +602,55 @@ if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register(`./sw.js?v=${APP_VERSION}`).then(reg => reg.update()).catch(() => {});
 }
 render();
+
+function renderAdminLogin() {
+  $app.innerHTML = `
+    <div class="client-shell">
+      <div class="client-hero">
+        <img src="logo.png" alt="FisioBeat logo">
+        <h1>FisioBeat Admin</h1>
+        <p>Conectado a Supabase. Tus datos se guardarán online.</p>
+      </div>
+      <section class="day-card auth-card">
+        <div class="field">
+          <label>Contraseña admin</label>
+          <input class="input" id="admin-password" type="password" autocomplete="current-password" placeholder="Contraseña de entrenador">
+        </div>
+        <button type="button" class="btn primary block" id="admin-login" style="margin-top:12px">Entrar</button>
+        <button type="button" class="btn block" id="admin-setup" style="margin-top:10px">Primera configuración</button>
+        <p class="muted" style="font-size:13px">Si es la primera vez, usa una contraseña nueva y guárdala. No es la contraseña de la base de datos.</p>
+      </section>
+    </div>`;
+
+  document.getElementById('admin-login').addEventListener('click', () => handleAdminLogin(false));
+  document.getElementById('admin-setup').addEventListener('click', () => handleAdminLogin(true));
+  document.getElementById('admin-password').addEventListener('keydown', e => {
+    if (e.key === 'Enter') handleAdminLogin(false);
+  });
+}
+
+async function handleAdminLogin(isSetup) {
+  if (adminLoading) return;
+  const input = document.getElementById('admin-password');
+  const password = input?.value.trim();
+  if (!password || password.length < 8) return toast('Usa una contraseña admin de al menos 8 caracteres');
+  adminLoading = true;
+  try {
+    if (isSetup) {
+      await setupCloudAdmin(password);
+    }
+    setAdminSession(password);
+    await loadCloudState(password);
+    renderAdmin();
+    toast(isSetup ? 'Supabase configurado' : 'Sesión admin iniciada');
+  } catch (error) {
+    console.error(error);
+    clearAdminSession();
+    toast(isSetup ? 'No se pudo configurar. Revisa si ya estaba configurado.' : 'Contraseña incorrecta o falta ejecutar el SQL');
+  } finally {
+    adminLoading = false;
+  }
+}
 
 function renderAdmin() {
   $app.innerHTML = `
@@ -498,7 +661,10 @@ function renderAdmin() {
             <img src="logo.png" alt="FisioBeat logo">
             <div class="brand-title"><strong>FISIOBEAT</strong><span>Training Admin</span></div>
           </div>
-          <button type="button" class="btn ghost" data-action="backup">Backup</button>
+          <div class="btn-row">
+            <button type="button" class="btn ghost" data-action="backup">Backup</button>
+            <button type="button" class="btn ghost" data-action="logout">Salir</button>
+          </div>
         </div>
       </div>
       <div class="grid">
@@ -509,6 +675,7 @@ function renderAdmin() {
           ${navButton('planner', 'Planificar', String(state.workouts.length))}
           ${navButton('exercises', 'Biblioteca', String(state.exercises.length))}
           ${navButton('templates', 'Plantillas', String(state.templates.length))}
+          ${navButton('feedback', 'Feedback', String(state.feedbacks.length))}
           ${navButton('deploy', 'Publicar gratis', 'GitHub')}
         </aside>
         <main class="main" id="main"></main>
@@ -519,12 +686,17 @@ function renderAdmin() {
     renderAdmin();
   }));
   document.querySelector('[data-action="backup"]')?.addEventListener('click', showBackupModal);
+  document.querySelector('[data-action="logout"]')?.addEventListener('click', () => {
+    clearAdminSession();
+    render();
+  });
   const main = document.getElementById('main');
   if (currentTab === 'dashboard') renderDashboard(main);
   if (currentTab === 'clients') renderClients(main);
   if (currentTab === 'planner') renderPlanner(main);
   if (currentTab === 'exercises') renderExercises(main);
   if (currentTab === 'templates') renderTemplates(main);
+  if (currentTab === 'feedback') renderFeedback(main);
   if (currentTab === 'deploy') renderDeploy(main);
 }
 
@@ -593,7 +765,7 @@ function clientItem(c) {
     <div class="item">
       <div>
         <div class="item-title">${escapeHtml(c.name)} ${c.active === false ? '<span class="badge">Inactivo</span>' : '<span class="badge green">Activo</span>'}</div>
-        <div class="item-meta">PIN: <strong>${escapeHtml(c.pin || '----')}</strong> · ${count} entrenamientos · ${escapeHtml(c.email || 'sin email')}</div>
+        <div class="item-meta">PIN: <strong>${escapeHtml(c.pin || '----')}</strong> · Código: <strong>${escapeHtml(c.publicCode || '')}</strong> · ${count} entrenamientos · ${escapeHtml(c.email || 'sin email')}</div>
       </div>
       <div class="btn-row">
         <button type="button" class="btn" data-plan-client="${c.id}">Planificar</button>
@@ -605,7 +777,7 @@ function clientItem(c) {
 }
 
 function showClientModal(clientId = '') {
-  const client = state.clients.find(c => c.id === clientId) || { id: '', name: '', email: '', phone: '', pin: randomPin(), active: true };
+  const client = state.clients.find(c => c.id === clientId) || { id: '', name: '', email: '', phone: '', pin: randomPin(), publicCode: publicCode('client'), active: true };
   modal(`
     <div class="modal-title"><h2>${clientId ? 'Editar cliente' : 'Nuevo cliente'}</h2><button type="button" class="btn ghost" data-close>✕</button></div>
     <div class="form-grid">
@@ -613,6 +785,7 @@ function showClientModal(clientId = '') {
       <div class="field"><label>PIN</label><input class="input" id="client-pin" value="${escapeHtml(client.pin)}" maxlength="8" placeholder="1234"><span class="help">Recomendado: 4 cifras.</span></div>
       <div class="field"><label>Email opcional</label><input class="input" id="client-email" value="${escapeHtml(client.email || '')}"></div>
       <div class="field"><label>Teléfono opcional</label><input class="input" id="client-phone" value="${escapeHtml(client.phone || '')}"></div>
+      <div class="field"><label>Código enlace</label><input class="input" id="client-code" value="${escapeHtml(client.publicCode || publicCode('client'))}"><span class="help">Identificador estable para el enlace del cliente.</span></div>
       <div class="field"><label>Estado</label><select class="select" id="client-active"><option value="true" ${client.active !== false ? 'selected' : ''}>Activo</option><option value="false" ${client.active === false ? 'selected' : ''}>Inactivo</option></select></div>
     </div>
     <div class="btn-row" style="margin-top:16px;justify-content:flex-end">
@@ -630,6 +803,7 @@ function showClientModal(clientId = '') {
       pin,
       email: document.getElementById('client-email').value.trim(),
       phone: document.getElementById('client-phone').value.trim(),
+      publicCode: document.getElementById('client-code').value.trim() || publicCode('client'),
       active: document.getElementById('client-active').value === 'true',
       createdAt: client.createdAt || new Date().toISOString()
     };
@@ -973,19 +1147,54 @@ function renderTemplates(main) {
   }));
 }
 
+function renderFeedback(main) {
+  const feedbacks = [...state.feedbacks].sort((a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')));
+  main.innerHTML = `
+    <section class="card">
+      <div class="card-header">
+        <div><h2>Feedback de clientes</h2><p>Respuestas guardadas desde la vista cliente.</p></div>
+        <button type="button" class="btn" id="refresh-feedback">Actualizar</button>
+      </div>
+      <div class="list">
+        ${feedbacks.length ? feedbacks.map(feedbackItem).join('') : '<div class="empty">Aún no hay feedback guardado.</div>'}
+      </div>
+    </section>`;
+  main.querySelector('#refresh-feedback')?.addEventListener('click', async () => {
+    try {
+      await loadCloudState(adminPassword);
+      renderAdmin();
+      toast('Feedback actualizado');
+    } catch (error) {
+      toast('No se pudo actualizar');
+    }
+  });
+}
+
+function feedbackItem(feedback) {
+  return `
+    <div class="item feedback-item">
+      <div>
+        <div class="item-title">${escapeHtml(feedback.client_name || 'Cliente')}</div>
+        <div class="item-meta">${escapeHtml(feedback.workout_date || '')} · ${feedback.completed ? 'Completado' : 'Pendiente'} · Esfuerzo: ${escapeHtml(displayRpe(feedback.effort))} · Molestias: ${escapeHtml(displayPain(feedback.pain))}</div>
+        ${feedback.note ? `<p>${escapeHtml(feedback.note)}</p>` : '<div class="item-meta">Sin nota libre.</div>'}
+      </div>
+      <span class="badge">${escapeHtml(feedback.updated_at ? new Date(feedback.updated_at).toLocaleString('es-ES') : '')}</span>
+    </div>`;
+}
+
 function renderDeploy(main) {
   main.innerHTML = `
     <section class="card">
-      <div class="card-header"><div><h2>Publicar gratis</h2><p>Esta versión funciona en GitHub Pages, Netlify o Vercel sin backend.</p></div></div>
+      <div class="card-header"><div><h2>Publicar</h2><p>La web se aloja en GitHub Pages y los datos se guardan en Supabase.</p></div></div>
       <div class="list">
         <div class="item"><div><div class="item-title">1. Sube estos archivos a GitHub</div><div class="item-meta">index.html, app.js, style.css, manifest, sw.js y logo.png.</div></div><span class="badge green">Gratis</span></div>
         <div class="item"><div><div class="item-title">2. Activa GitHub Pages</div><div class="item-meta">Settings → Pages → Deploy from branch → main → /root.</div></div><span class="badge">URL pública</span></div>
-        <div class="item"><div><div class="item-title">3. Entra desde tu móvil</div><div class="item-meta">Guárdala en pantalla de inicio y úsala como app.</div></div><span class="badge orange">PWA</span></div>
+        <div class="item"><div><div class="item-title">3. Ejecuta el SQL de Supabase</div><div class="item-meta">Crea tablas, funciones y seguridad RLS antes de usar la app.</div></div><span class="badge orange">Base de datos</span></div>
       </div>
     </section>
     <section class="card">
-      <div class="card-header"><div><h2>Limitación de esta versión sin servidor</h2></div></div>
-      <p class="muted">Los datos del panel se guardan en el navegador desde el que trabajas. Haz backups. Cuando cambies la planificación de un cliente, genera y envía un nuevo enlace cifrado. Para sincronización automática entre tus dispositivos y feedback automático del cliente habría que añadir Supabase/Firebase en una versión 2.</p>
+      <div class="card-header"><div><h2>Modelo de datos</h2></div></div>
+      <p class="muted">El admin guarda clientes, ejercicios, plantillas y entrenamientos en Supabase. El cliente usa un enlace estable y solo recibe hoy/ayer tras validar su PIN.</p>
     </section>`;
 }
 
@@ -993,8 +1202,6 @@ async function generateClientLink(clientId) {
   const client = state.clients.find(c => c.id === clientId);
   if (!client) return;
   if (client.active === false) return toast('Este cliente está inactivo. Actívalo antes de generar enlace.');
-  // Si el entrenador está en Planificar y acaba de escribir notas sin pulsar guardar,
-  // las sincronizamos antes de crear el enlace cifrado del cliente.
   if (editingWorkout && editingWorkout.clientId === clientId) {
     try {
       syncWorkoutFromUI();
@@ -1003,27 +1210,16 @@ async function generateClientLink(clientId) {
       console.warn('No se pudo sincronizar el borrador antes de generar enlace', error);
     }
   }
-  const workouts = state.workouts
-    .filter(w => w.clientId === clientId)
-    .sort((a, b) => a.date.localeCompare(b.date));
+  const workouts = state.workouts.filter(w => w.clientId === clientId);
   if (!workouts.length) return toast('Este cliente aún no tiene entrenamientos');
-  if (!window.crypto?.subtle) return toast('Tu navegador no permite cifrado aquí. Usa Safari/Chrome con HTTPS.');
-  const payload = {
-    payloadVersion: 1,
-    v: 1,
-    client: { name: client.name },
-    clientName: client.name,
-    generatedAt: new Date().toISOString(),
-    workouts: workouts.map(normalizeWorkout)
-  };
   try {
-    const encrypted = await encryptPayload(payload, client.pin);
+    await saveCloudState();
     const basePath = location.pathname.replace(/[^/]*$/, '');
     const base = `${location.origin}${basePath}`;
-    const url = `${base}client.html?plan=${encrypted}`;
+    const url = `${base}client.html?client=${encodeURIComponent(client.publicCode || client.id)}`;
     modal(`
       <div class="modal-title"><h2>Enlace para ${escapeHtml(client.name)}</h2><button type="button" class="btn ghost" data-close>✕</button></div>
-      <p class="muted">Enlace cifrado con PIN. Envía el enlace y el PIN por WhatsApp. El cliente podrá elegir Español o English antes de entrar. Importante: debe abrir este enlace y añadirlo a pantalla de inicio desde esa misma página.</p>
+      <p class="muted">Enlace estable conectado a Supabase. Envía este enlace una sola vez junto con el PIN. Cuando programes nuevos días, el cliente seguirá usando el mismo enlace.</p>
       <div class="field"><label>PIN</label><div class="codebox">${escapeHtml(client.pin)}</div></div>
       <div class="field" style="margin-top:12px"><label>Enlace privado</label><div class="codebox" id="generated-url">${escapeHtml(url)}</div></div>
       <div class="btn-row" style="margin-top:16px"><button type="button" class="btn primary" id="copy-generated">Copiar enlace</button><button type="button" class="btn" id="open-generated">Probar enlace</button></div>`);
@@ -1031,7 +1227,7 @@ async function generateClientLink(clientId) {
     document.getElementById('open-generated').addEventListener('click', () => window.open(url, '_blank'));
   } catch (error) {
     console.error(error);
-    toast('No se pudo generar el enlace cifrado');
+    toast('No se pudo guardar en Supabase antes de generar enlace');
   }
 }
 
@@ -1066,7 +1262,8 @@ function normalizeClientPayload(payload = {}) {
     generatedAt: safe.generatedAt || '',
     clientName,
     client: { name: clientName },
-    workouts: Array.isArray(safe.workouts) ? safe.workouts.map(normalizeWorkout) : []
+    workouts: Array.isArray(safe.workouts) ? safe.workouts.map(normalizeWorkout) : [],
+    feedbacks: Array.isArray(safe.feedbacks) ? safe.feedbacks.map(normalizeFeedback) : []
   };
 }
 
@@ -1097,10 +1294,11 @@ function base64UrlDecode(str) {
   return bytes;
 }
 
-function renderClientGate(token = '', fromCache = false) {
-  token = token || getPlanTokenFromLocation() || getClientCache()?.token || '';
-  if (!token) return renderMissingClientPlan();
-  saveClientToken(token);
+function renderClientGate(code = '', fromCache = false) {
+  code = code || getClientCodeFromLocation() || getClientCache()?.code || '';
+  if (!code) return renderMissingClientPlan();
+  saveClientCode(code);
+  clientAccess.code = code;
   $app.innerHTML = `
     <div class="client-shell">
       <div class="client-hero">
@@ -1120,8 +1318,24 @@ function renderClientGate(token = '', fromCache = false) {
     const pin = document.getElementById('client-pin').value.trim();
     if (!pin) return toast(t('enterPin'));
     try {
-      clientPayload = normalizeClientPayload(await decryptPayload(token, pin));
-      saveClientToken(token);
+      const payload = await supabaseRpc('client_get_plan', {
+        client_code: code,
+        client_pin: pin,
+        visible_today: todayKey()
+      });
+      clientPayload = normalizeClientPayload(payload);
+      clientFeedback = {};
+      clientPayload.feedbacks.forEach(feedback => {
+        if (!feedback.workout_id) return;
+        clientFeedback[feedback.workout_id] = {
+          completed: feedback.completed,
+          rpe: feedback.effort,
+          pain: feedback.pain,
+          note: feedback.note
+        };
+      });
+      clientAccess = { code, pin };
+      saveClientCode(code);
       renderClientView();
     } catch (error) {
       console.error(error);
@@ -1147,7 +1361,7 @@ function renderMissingClientPlan() {
     </div>`;
   attachLanguageSwitch();
   document.getElementById('go-admin')?.addEventListener('click', () => {
-    clearClientToken();
+    clearClientCode();
     location.href = './index.html';
   });
 }
@@ -1155,10 +1369,9 @@ function renderMissingClientPlan() {
 function renderClientView() {
   if (!clientPayload) return renderClientGate();
   const clientName = clientPayload.clientName || clientPayload.client?.name || 'FisioBeat';
-  const visibleDates = [todayKey(0), todayKey(-1)];
-  const workouts = visibleDates
-    .map(date => clientPayload.workouts.find(w => w.date === date))
-    .filter(Boolean);
+  const todayWorkout = clientPayload.workouts.find(w => w.date === todayKey(0));
+  const yesterdayWorkout = clientPayload.workouts.find(w => w.date === todayKey(-1));
+  const selectedWorkout = selectedClientDay === 'yesterday' ? yesterdayWorkout : todayWorkout;
   $app.innerHTML = `
     <div class="client-shell">
       <div class="client-hero">
@@ -1167,13 +1380,22 @@ function renderClientView() {
         <p>${escapeHtml(t('trainingPlan'))} · ${escapeHtml(formatDate(todayKey(), clientLang))}</p>
         ${languageSwitchHtml()}
       </div>
-      ${workouts.length ? workouts.map(w => dayCard(w)).join('') : `<section class="day-card"><div class="empty">${escapeHtml(t('noVisibleWorkout'))}</div></section>`}
+      <div class="day-switch">
+        <button type="button" class="${selectedClientDay === 'today' ? 'active' : ''}" data-client-day="today">${escapeHtml(t('today'))}</button>
+        <button type="button" class="${selectedClientDay === 'yesterday' ? 'active' : ''}" data-client-day="yesterday">${escapeHtml(t('yesterday'))}</button>
+      </div>
+      ${selectedWorkout ? dayCard(selectedWorkout) : `<section class="day-card"><div class="empty">${escapeHtml(selectedClientDay === 'today' ? 'No hay entrenamiento para hoy.' : 'No hay entrenamiento para ayer.')}</div></section>`}
     </div>`;
   attachLanguageSwitch();
+  document.querySelectorAll('[data-client-day]').forEach(btn => btn.addEventListener('click', () => {
+    selectedClientDay = btn.dataset.clientDay;
+    renderClientView();
+  }));
   document.querySelectorAll('[data-rpe]').forEach(btn => btn.addEventListener('click', () => setClientRpe(btn.dataset.workout, btn.dataset.rpe)));
   document.querySelectorAll('[data-pain]').forEach(btn => btn.addEventListener('click', () => setClientPain(btn.dataset.workout, btn.dataset.pain)));
   document.querySelectorAll('[data-complete]').forEach(btn => btn.addEventListener('click', () => completeWorkout(btn.dataset.complete)));
   document.querySelectorAll('[data-copy-feedback]').forEach(btn => btn.addEventListener('click', () => copyFeedback(btn.dataset.copyFeedback)));
+  document.querySelectorAll('[data-note]').forEach(el => el.addEventListener('input', () => scheduleClientFeedbackSave(el.dataset.note)));
 }
 
 function dayCard(workout) {
@@ -1223,6 +1445,7 @@ function setClientRpe(workoutId, rpe) {
   clientFeedback[workoutId] = clientFeedback[workoutId] || {};
   clientFeedback[workoutId].rpe = rpe;
   persistVisibleNotes();
+  saveClientFeedback(workoutId).catch(() => toast('No se pudo guardar feedback'));
   renderClientView();
 }
 
@@ -1230,6 +1453,7 @@ function setClientPain(workoutId, pain) {
   clientFeedback[workoutId] = clientFeedback[workoutId] || {};
   clientFeedback[workoutId].pain = pain;
   persistVisibleNotes();
+  saveClientFeedback(workoutId).catch(() => toast('No se pudo guardar feedback'));
   renderClientView();
 }
 
@@ -1246,8 +1470,34 @@ function completeWorkout(workoutId) {
   clientFeedback[workoutId] = clientFeedback[workoutId] || {};
   clientFeedback[workoutId].completed = true;
   clientFeedback[workoutId].completedAt = new Date().toISOString();
+  saveClientFeedback(workoutId).catch(() => toast('No se pudo guardar feedback'));
   renderClientView();
   toast(t('completedToast'));
+}
+
+function scheduleClientFeedbackSave(workoutId) {
+  persistVisibleNotes();
+  clearTimeout(clientFeedbackSaveTimers[workoutId]);
+  clientFeedbackSaveTimers[workoutId] = setTimeout(() => {
+    saveClientFeedback(workoutId).catch(() => toast('No se pudo guardar feedback'));
+  }, 700);
+}
+
+async function saveClientFeedback(workoutId) {
+  if (!clientAccess.code || !clientAccess.pin) return;
+  const workout = clientPayload?.workouts?.find(w => w.id === workoutId);
+  if (!workout) return;
+  const fb = clientFeedback[workoutId] || {};
+  await supabaseRpc('client_submit_feedback', {
+    client_code: clientAccess.code,
+    client_pin: clientAccess.pin,
+    workout_id_input: workoutId,
+    workout_date_input: workout.date,
+    completed_input: fb.completed === true,
+    effort_input: fb.rpe || '',
+    pain_input: fb.pain || '',
+    note_input: fb.note || ''
+  });
 }
 
 function copyFeedback(workoutId) {

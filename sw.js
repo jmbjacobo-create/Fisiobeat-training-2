@@ -1,4 +1,4 @@
-const CACHE = 'fisiobeat-training-v202606231';
+const CACHE = 'fisiobeat-training-v202606261';
 const ASSETS = ['./', './index.html', './client.html', './style.css', './app.js', './manifest.webmanifest', './logo.png'];
 
 self.addEventListener('install', event => {

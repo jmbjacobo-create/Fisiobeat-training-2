@@ -2,7 +2,7 @@
   "name": "FisioBeat Training Admin",
   "short_name": "FisioBeat Admin",
   "description": "Panel administrador para crear planificaciones FisioBeat.",
-  "start_url": "./index.html?v=202606231",
+  "start_url": "./index.html?v=202606261",
   "display": "standalone",
   "background_color": "#05060d",
   "theme_color": "#ff7a00",

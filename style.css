@@ -352,9 +352,42 @@ button { cursor: pointer; }
   display: grid;
   gap: 10px;
 }
+.feedback-item {
+  align-items: flex-start;
+}
+.feedback-item p {
+  color: var(--soft);
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+}
 .segmented { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; }
 .segmented button { min-height: 42px; border-radius: 13px; border: 1px solid var(--line); background: rgba(255,255,255,.04); color: var(--soft); }
 .segmented button.active { background: rgba(255,122,0,.17); border-color: var(--orange); color: #fff; }
+
+.day-switch {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 8px;
+  margin: 0 0 14px;
+}
+.day-switch button {
+  min-height: 48px;
+  border-radius: 16px;
+  border: 1px solid rgba(255,255,255,.12);
+  background: rgba(255,255,255,.05);
+  color: var(--soft);
+  font-weight: 900;
+}
+.day-switch button.active {
+  background: var(--orange);
+  border-color: var(--orange);
+  color: #080a12;
+}
+
+.auth-card {
+  max-width: 520px;
+  margin-inline: auto;
+}
 
 .empty {
   border: 1px dashed rgba(255,255,255,.16);
